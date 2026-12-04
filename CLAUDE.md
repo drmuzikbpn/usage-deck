@@ -10,7 +10,7 @@ and changes only under `windows/` cut no release. **Spec is authoritative:** `do
 
 ## Commands
 - `npm test` · `npm run typecheck` · `npm run lint` · `npm run build` (dist/, ESM, Node ≥ 20)
-- lefthook pre-commit runs lint + typecheck.
+- lefthook pre-commit runs lint + typecheck; commit-msg + pre-push run the `/myship` attestation check (commit flow in CONTRIBUTING.md).
 - **`main` is protected: changes land through a pull request** (ruleset "daemon: main via pull
   request"; required checks `test (ubuntu-latest)` + `test (macos-latest)`). Never push to
   `main` directly, even though admin rights would bypass it. Branch, `gh pr create`, then

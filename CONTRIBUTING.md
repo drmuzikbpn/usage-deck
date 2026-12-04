@@ -68,6 +68,14 @@ up once with `brew install ggshield` (or `pipx install ggshield`) and `ggshield 
 needs a free GitGuardian account. Clear a confirmed false positive with
 `ggshield secret ignore --last-found`; never commit with `--no-verify`.
 
+Every commit also carries a `Ship-Attest` trailer, the record that the maintainer's `/myship`
+review ran on exactly that change. Commit as: `git add`, then
+`node scripts/ship-attest.mjs stage --findings "<findings or none>"` (`--amend` when amending),
+then a plain `git commit` with no `-a` and no paths. The `commit-msg` hook refuses a staged tree
+`stage` did not record, and `pre-push` and the `ship-attest` workflow refuse a trailer that no
+longer matches its diff. Commits authored before `enforceFrom` in `.ship-attest.json` are exempt.
+`scripts/ship-attest.mjs` is vendored from claude-kit: change it there, not here.
+
 ## What may not be committed
 
 This is a public repository, so `scripts/public-check.sh` reads the staged diff before every
