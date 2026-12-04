@@ -274,9 +274,12 @@ export function ciRange(env = process.env) {
   if (ev === 'push') {
     const before = env.GITHUB_EVENT_BEFORE;
     if (before && !ZERO.test(before) && gitOk(['cat-file', '-e', `${before}^{commit}`])) return [sha, `^${before}`];
-    // New branch: everything not already on another remote branch.
+    // New branch: everything not already on another remote branch. --remotes
+    // matches --exclude against the name without refs/remotes/, so the pattern is
+    // origin/<branch>; the full ref name never matches, and the pushed branch's
+    // own tip would then hide every commit (0 checked).
     const branch = env.GITHUB_REF_NAME;
-    return [sha, '--not', `--exclude=refs/remotes/origin/${branch}`, '--remotes=origin'];
+    return [sha, '--not', `--exclude=origin/${branch}`, '--remotes=origin'];
   }
   throw new Error(`unsupported event: ${ev}`);
 }
