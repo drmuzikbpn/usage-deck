@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Even Seal Productions
+# ship-attest (installed by claude-kit/ship-attest/install-repo.sh — edit there, not here).
+# ship-attest: repo-managed — tailored to this repo; install-repo.sh keeps it, and --check
+# still holds the "Verify /myship attestations" step to the kit template.
+# Re-checks on GitHub what the local pre-push hook checks: every commit in the push or
+# pull request carries a Ship-Attest trailer matching its content. Catches --no-verify,
+# a machine without the hooks installed, and commits made in the GitHub UI.
+# Make it a REQUIRED status check in branch protection for it to block a merge.
+name: ship-attest
+on:
+  push:
+    # Every branch by default: a REQUIRED check on a branch that takes direct pushes only
+    # accepts a commit that already carries the passing status, so the check must run on
+    # the branch a commit is pushed from first. (install-repo.sh --branches narrows it.)
+    branches: ['**']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  ship-attest:
+    # The job name is the status-check context to mark REQUIRED: "ship-attest".
+    name: ship-attest
+    # install-repo.sh --runner sets this; a repo on self-hosted runners must pass its own.
+    runs-on: ubuntu-latest
+    # A runaway backstop; the check itself takes seconds.
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      # The verifier is plain Node with no dependencies; a self-hosted runner may not have it.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: { node-version: 22 }
+      - name: Verify /myship attestations
+        # Run the verifier as it stood BEFORE this push (the PR base, the pre-push tip,
+        # or the default branch for a new branch), so a push cannot carry its own
+        # always-pass copy. Only where none of those has it (the install commit
+        # itself) does the pushed copy run.
+        run: |
+          src=""
+          for ref in "$PR_BASE" "$GITHUB_EVENT_BEFORE" "origin/$DEFAULT_BRANCH"; do
+            case "$ref" in ""|0000000000000000000000000000000000000000|origin/) continue ;; esac
+            if git cat-file -e "$ref:scripts/ship-attest.mjs" 2>/dev/null; then src="$ref"; break; fi
+          done
+          if [ -n "$src" ]; then
+            git show "$src:scripts/ship-attest.mjs" > "$RUNNER_TEMP/ship-attest.mjs"
+            # Config from the same place: a push cannot widen its own exemptions.
+            # Absent there -> defaults (every commit checked).
+            git show "$src:.ship-attest.json" > "$RUNNER_TEMP/ship-attest.json" 2>/dev/null || rm -f "$RUNNER_TEMP/ship-attest.json"
+            export SHIP_ATTEST_CONFIG="$RUNNER_TEMP/ship-attest.json"
+            echo "verifier and config: from $src"
+          else
+            cp scripts/ship-attest.mjs "$RUNNER_TEMP/ship-attest.mjs"
+            echo "verifier: no earlier copy (install commit), using the pushed copy"
+          fi
+          node "$RUNNER_TEMP/ship-attest.mjs" ci
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
