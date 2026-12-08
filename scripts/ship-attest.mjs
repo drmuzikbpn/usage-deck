@@ -1,4 +1,6 @@
-#!/usr/bin/env node
+// biome-ignore-all format: vendored from claude-kit; install-repo.sh --check compares it byte for byte
+// biome-ignore-all lint: vendored from claude-kit
+// biome-ignore-all assist: vendored from claude-kit
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Even Seal Productions
 // ship-attest-body-begin — everything below this line is the canonical body from
@@ -11,6 +13,8 @@
  *   A commit trailer, written at commit time:
  *     Ship-Attest: v1 patch=<git patch-id --verbatim of the commit's diff> findings=<text>
  *     Ship-Attest: v1 tree=<tree id> findings=<text>          (merge commits only)
+ *   A merge needs none when its tree is exactly git's automatic merge of its two
+ *   parents (`git merge-tree --write-tree`, git 2.40+, repo merge drivers ignored); any other merge needs tree=.
  *   The trailer lives in the commit itself, so there is no side file, no notes ref,
  *   and nothing that needs its own commit (no recursion). Any clone — a second
  *   machine, CI — verifies it from history alone.
@@ -22,9 +26,14 @@
  *
  * COMMANDS
  *   stage --findings <text> [--amend]   /myship: record that the STAGED change was
- *                                       audited. Single use. Prints the trailer.
+ *                                       audited. Prints the trailer. Good for ONE commit
+ *                                       attempt, within STAGE_TTL_MIN minutes.
+ *   pre-commit                          hook: claim the stage for this attempt. A stage an
+ *                                       earlier attempt claimed (a hook failed, the message
+ *                                       was empty) is spent and is deleted here.
  *   commit-msg <file>                   hook: refuse a commit whose staged tree was
- *                                       not staged by `stage`; write the trailer.
+ *                                       not staged by `stage`; write the trailer. The
+ *                                       stage is used up whatever the outcome.
  *   pre-push <remote>                   hook: refuse to push any unattested commit.
  *   verify <rev-range>...               check commits (e.g. origin/dev..HEAD).
  *   report <base>..<tip>                verify, then print the /myship report line.
@@ -39,19 +48,40 @@
  *
  * CONFIG  (.ship-attest.json at the repo root, optional)
  *   { "enforceFrom": "<ISO date>",           commits AUTHORED before this are exempt
- *     "exemptAuthors": ["\\[bot\\]"] }       regexes matched against "Name <email>"
+ *     "exemptAuthors": [BOT_AUTHORS] }        regexes matched against "Name <email>";
+ *                                           the default is GitHub's bot noreply form only.
+ *   An author is self-asserted, so `report` names every commit an author rule exempted.
  *   SHIP_ATTEST_CONFIG=<path> reads the config from there instead (a missing file
  *   means defaults). The CI workflow uses it to judge a push by the config, and the
  *   verifier, as they stood BEFORE that push.
  *
+ * ONE ATTEMPT PER STAGE
+ *   A stage authorises the next commit attempt only. pre-commit marks it claimed;
+ *   commit-msg deletes it before checking anything. So an attempt that dies anywhere
+ *   (pre-commit, an empty message, a refusal) leaves nothing a later plain `git commit`
+ *   of the identical change could use: the next attempt needs its own stage. A stage
+ *   older than STAGE_TTL_MIN is refused and deleted.
+ *
+ * The first lines keep Biome off this file in any repo that vendors it, whatever that
+ * repo's Biome config (Prettier is kept off by install-repo.sh through .prettierignore):
+ * a reformat would read as drift. They come before the copyright header because Biome
+ * only honours a file-wide suppression at the very top. ESLint needs no directive: the
+ * code is clean under its recommended rules, and a blanket eslint-disable would itself
+ * warn as unused, failing a repo that lints with --max-warnings 0. There is no shebang for the same reason; the
+ * hooks and CI run it as `node scripts/ship-attest.mjs`.
+ *
  * Dependency-free: Node >= 18 and git >= 2.40 (patch-id --verbatim). No npm install.
  */
-import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { copyFileSync, existsSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-export const VERSION = '1.0.0';
+export const VERSION = '1.2.1';
+/** GitHub's own bot identity, e.g. `dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>`.
+ * Anchored: a name that merely ends in [bot] is not a bot. */
+export const BOT_AUTHORS = '^[^<]*\\[bot\\] <\\d+\\+[^@<>]+\\[bot\\]@users\\.noreply\\.github\\.com>$';
+export const STAGE_TTL_MIN = 15;
 const TRAILER = 'Ship-Attest';
 const ZERO = /^0+$/;
 // Every flag that a user's git config could otherwise change is pinned, so the diff —
@@ -78,6 +108,24 @@ function patchIdOf(diffText) {
   if (diffText.trim() === '') return 'empty';
   const out = git(['patch-id', '--verbatim'], { input: diffText }).trim();
   return out.split(/\s+/)[0] || 'empty';
+}
+
+/**
+ * The tree the index (GIT_INDEX_FILE, if git set one) holds, without taking index.lock. `git write-tree` on the
+ * real index locks it, so an editor's `git status` running at that instant refused the commit (BeeBop-Camera,
+ * 2026-12-08). It works on a copy beside the index instead: the same directory, so a split index finds its
+ * shared index file.
+ */
+export function indexTree() {
+  const index = gitLine(['rev-parse', '--path-format=absolute', '--git-path', 'index']); // honours GIT_INDEX_FILE
+  const copy = `${index}.ship-attest-${process.pid}`;
+  try {
+    if (existsSync(index)) copyFileSync(index, copy); // none yet (a new repo): write-tree on a missing copy is empty
+    return git(['write-tree'], { env: { ...process.env, GIT_INDEX_FILE: copy } }).trim();
+  } finally {
+    rmSync(copy, { force: true });
+    rmSync(`${copy}.lock`, { force: true });
+  }
 }
 
 function emptyTree() {
@@ -109,7 +157,7 @@ export function loadConfig(root = repoRoot()) {
   // cannot exempt itself by widening exemptAuthors or moving enforceFrom.
   const override = process.env.SHIP_ATTEST_CONFIG;
   const file = override !== undefined ? override : join(root, '.ship-attest.json');
-  const cfg = { enforceFrom: null, exemptAuthors: ['\\[bot\\]'] };
+  const cfg = { enforceFrom: null, exemptAuthors: [BOT_AUTHORS] };
   if (existsSync(file)) {
     const raw = JSON.parse(readFileSync(file, 'utf8'));
     if (raw.enforceFrom) {
@@ -149,7 +197,7 @@ function inMerge() {
 // ---------------------------------------------------------------- stage
 export function stage({ findings, amend = false }) {
   const f = cleanFindings(findings);
-  const tree = gitLine(['write-tree']);
+  const tree = indexTree();
   const merge = inMerge();
   let token;
   if (merge) {
@@ -168,20 +216,60 @@ export function stage({ findings, amend = false }) {
   return { record, trailer: formatTrailer({ ...token, findings: f }) };
 }
 
+// ---------------------------------------------------------------- pre-commit
+function readToken(tp) {
+  try {
+    return JSON.parse(readFileSync(tp, 'utf8'));
+  } catch {
+    return null; // unreadable: treated as no stage
+  }
+}
+function expired(token, now = Date.now()) {
+  const at = Date.parse(token?.at);
+  return Number.isNaN(at) || now - at > STAGE_TTL_MIN * 60_000;
+}
+
+/** Claim the stage for this commit attempt; a stage already claimed belongs to an attempt that died. */
+export function preCommit(now = Date.now()) {
+  const tp = tokenPath();
+  if (!existsSync(tp)) return { ok: true };
+  const token = readToken(tp);
+  if (!token || token.claimed || expired(token, now)) {
+    unlinkSync(tp);
+    return { ok: true, note: 'a stage left by an earlier commit attempt (or an expired one) was discarded; run stage again' };
+  }
+  writeFileSync(tp, JSON.stringify({ ...token, claimed: new Date(now).toISOString() }, null, 2) + '\n');
+  return { ok: true };
+}
+
 // ---------------------------------------------------------------- commit-msg
-export function commitMsg(msgFile) {
+const NO_STAGE =
+  'no /myship attestation for this commit.\n'
+  + '  Run /myship. Its Commit step stages the change, then runs\n'
+  + '    node scripts/ship-attest.mjs stage --findings "<audit findings, or none>"\n'
+  + '  and commits with a plain `git commit` (not -a, not with paths).\n'
+  + '  A stage is good for one commit attempt: after a failed attempt, run stage again.';
+
+export function commitMsg(msgFile, now = Date.now()) {
   const tp = tokenPath();
   if (!existsSync(tp)) {
     if (inMerge()) return { ok: true, note: 'merge commit: verified at push (a clean merge needs no attestation)' };
+    throw new Refusal(NO_STAGE);
+  }
+  const token = readToken(tp);
+  unlinkSync(tp); // one attempt per stage: used up here, whatever happens next
+  if (!token?.claimed) {
+    // `git merge` runs no pre-commit; a stage nobody claimed is not this merge's
+    if (inMerge()) return { ok: true, note: 'merge commit: verified at push (a clean merge needs no attestation)' };
     throw new Refusal(
-      'no /myship attestation for this commit.\n'
-      + '  Run /myship. Its Commit step stages the change, then runs\n'
-      + '    node scripts/ship-attest.mjs stage --findings "<audit findings, or none>"\n'
-      + '  and commits with a plain `git commit` (not -a, not with paths).',
+      'the stage was not claimed by this commit attempt (no ship-attest pre-commit hook ran).\n'
+      + '  Re-run claude-kit/ship-attest/install-repo.sh and `lefthook install`, then stage again.',
     );
   }
-  const token = JSON.parse(readFileSync(tp, 'utf8'));
-  const tree = gitLine(['write-tree']); // honours GIT_INDEX_FILE, i.e. what is being committed
+  if (expired(token, now)) {
+    throw new Refusal(`the /myship stage is older than ${STAGE_TTL_MIN} min. Run stage again on the final index.`);
+  }
+  const tree = indexTree(); // honours GIT_INDEX_FILE, i.e. what is being committed
   if (tree !== token.tree) {
     throw new Refusal(
       'the change being committed is not the one /myship staged.\n'
@@ -192,7 +280,6 @@ export function commitMsg(msgFile) {
   }
   const trailer = formatTrailer(token);
   git(['interpret-trailers', '--in-place', '--if-exists', 'replace', '--trailer', trailer, msgFile]);
-  unlinkSync(tp); // single use: the next commit needs its own stage
   return { ok: true, trailer };
 }
 
@@ -207,15 +294,16 @@ export function verifyCommit(c, cfg) {
   const info = commitInfo(c);
   const short = c.slice(0, 10);
   if (cfg.enforceFrom !== null && info.authorTs < cfg.enforceFrom) return { c, ok: true, why: 'before enforceFrom' };
-  if (cfg.exemptRegexes.some((r) => r.test(info.author))) return { c, ok: true, why: `exempt author ${info.author}` };
+  if (cfg.exemptRegexes.some((r) => r.test(info.author))) return { c, ok: true, why: `exempt author ${info.author}`, exempt: info.author };
   const t = parseTrailer(info.body);
   if (t?.malformed) return { c, ok: false, why: `${short}: malformed trailer: ${t.malformed}` };
   if (info.parents.length > 1) {
-    const cc = git(['diff-tree', '--cc', '--no-commit-id', ...DIFF_FLAGS, c]).trim();
-    if (cc === '') return { c, ok: true, why: 'clean merge', findings: t?.findings };
     const tree = gitLine(['rev-parse', `${c}^{tree}`]);
+    // Clean means exactly what git's own merge of the parents gives. `diff-tree --cc` is not enough:
+    // it is also empty for a merge that silently keeps one side (`-s ours`, a hand-reverted hunk).
+    if (info.parents.length === 2 && autoMergeTree(info.parents) === tree) return { c, ok: true, why: 'clean merge', findings: t?.findings };
     if (t?.kind === 'tree' && t.id === tree) return { c, ok: true, why: 'attested merge resolution', findings: t.findings };
-    return { c, ok: false, why: `${short}: merge with conflict resolution has no matching attestation (needs tree=${tree})` };
+    return { c, ok: false, why: `${short}: merge differs from git's automatic merge of its parents and has no matching attestation (needs tree=${tree})` };
   }
   if (!t) return { c, ok: false, why: `${short}: no Ship-Attest trailer — /myship did not run on this commit` };
   const want = commitPatchId(c);
@@ -223,6 +311,24 @@ export function verifyCommit(c, cfg) {
     return { c, ok: false, why: `${short}: trailer does not match the change (attested ${t.kind}=${t.id}, commit is patch=${want}) — re-run /myship after the amend/rebase` };
   }
   return { c, ok: true, why: 'attested', findings: t.findings };
+}
+
+/** The tree `git merge-tree` produces for two parents, or null when it conflicts. Needs git 2.40+.
+ * The merge is git's plain one, whatever the repo says: a `.gitattributes` merge driver (`merge=keep`
+ * with `merge.keep.driver=true`) would otherwise make the reference merge drop a side too. Attributes
+ * come from the empty tree, no attributes file, merge settings at their defaults; a repo that sets
+ * attributes in .git/info/attributes (which nothing overrides) gets no automatic pass at all. */
+function autoMergeTree([p1, p2]) {
+  const info = gitLine(['rev-parse', '--git-path', 'info/attributes']);
+  if (existsSync(info) && readFileSync(info, 'utf8').trim() !== '') return null;
+  const r = spawnSync('git', [
+    ...GIT_PINS, `--attr-source=${emptyTree()}`, '-c', 'core.attributesFile=/dev/null',
+    '-c', 'merge.renormalize=false', '-c', 'merge.renames=true', '-c', 'merge.directoryRenames=conflict',
+    'merge-tree', '--write-tree', p1, p2,
+  ], { encoding: 'utf8', maxBuffer: 1 << 30 });
+  if (r.status === 0) return r.stdout.split('\n')[0].trim();
+  if (r.status === 1) return null; // conflicts: only an attested resolution passes
+  throw new Error(`git merge-tree --write-tree failed (git 2.40 or later is required to verify merges): ${(r.stderr || '').trim()}`);
 }
 
 export function commitsIn(revArgs) {
@@ -290,7 +396,10 @@ export function report(range) {
   if (bad.length) { printBad(bad, `in ${range}`); return null; }
   const findings = [...new Set(results.map((r) => r.findings).filter(Boolean))];
   const nonNone = findings.filter((f) => f.toLowerCase() !== 'none');
-  return `/ship run on ${range}: ${nonNone.length ? nonNone.join('; ') : 'none'}`;
+  // An author is self-asserted: say which commits a rule let through unaudited.
+  const exempt = results.filter((r) => r.exempt).map((r) => `${r.c.slice(0, 7)} ${r.exempt}`);
+  const tail = exempt.length ? ` (not audited, exempt author: ${exempt.join(', ')})` : '';
+  return `/ship run on ${range}: ${nonNone.length ? nonNone.join('; ') : 'none'}${tail}`;
 }
 
 // ---------------------------------------------------------------- cli
@@ -307,6 +416,11 @@ export function main(argv, stdinText = '') {
         const { trailer } = stage({ findings: arg(rest, '--findings'), amend: rest.includes('--amend') });
         console.log(trailer);
         console.error('ship-attest: staged change recorded; the next `git commit` carries this trailer.');
+        return 0;
+      }
+      case 'pre-commit': {
+        const r = preCommit();
+        if (r.note) console.error(`ship-attest: ${r.note}`);
         return 0;
       }
       case 'commit-msg': {
@@ -341,7 +455,7 @@ export function main(argv, stdinText = '') {
         console.log(VERSION);
         return 0;
       default:
-        console.error('usage: ship-attest.mjs stage|commit-msg|pre-push|verify|report|ci|--version (see header)');
+        console.error('usage: ship-attest.mjs stage|pre-commit|commit-msg|pre-push|verify|report|ci|--version (see header)');
         return 2;
     }
   } catch (e) {

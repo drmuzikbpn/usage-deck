@@ -36,11 +36,14 @@ describe('licence headers', () => {
     expect(files.length).toBeGreaterThan(100);
   });
 
-  it('every owned source file starts with the SPDX and copyright lines (after any shebang)', () => {
+  it('every owned source file starts with the SPDX and copyright lines (after any shebang or Biome suppressions)', () => {
     const missing: string[] = [];
     for (const file of files) {
       const lines = readFileSync(file, 'utf8').split('\n');
-      const start = lines[0]?.startsWith('#!') ? 1 : 0;
+      // A shebang comes first; so do the vendored ship-attest script's `// biome-ignore-all` lines,
+      // which Biome honours only at the very top of a file.
+      let start = lines[0]?.startsWith('#!') ? 1 : 0;
+      while (lines[start]?.startsWith('// biome-ignore-all ')) start += 1;
       if (!line(lines[start]).endsWith(SPDX) || !line(lines[start + 1]).endsWith(COPYRIGHT)) {
         missing.push(relative(ROOT, file));
       }
