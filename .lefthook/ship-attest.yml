@@ -2,6 +2,12 @@
 # Merged into lefthook.yml through its `extends:` list. After pulling this file in,
 # run `lefthook install` once from the MAIN checkout so the commit-msg and pre-push
 # shims exist (lefthook only installs shims for hooks named in the config).
+# pre-commit claims the /myship stage for this attempt: an attempt that dies before
+# commit-msg (another hook failed) cannot leave it for a later plain `git commit`.
+pre-commit:
+  commands:
+    ship-attest:
+      run: node scripts/ship-attest.mjs pre-commit
 commit-msg:
   commands:
     ship-attest:

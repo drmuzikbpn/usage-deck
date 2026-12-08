@@ -24,7 +24,8 @@ section covering anything you are about to change.
   text. Examples use `example.test` addresses and the RFC 5737 documentation IPs
   (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`). Test keys are generated inside the tests.
 - **Every source file carries the licence header** — `SPDX-License-Identifier: MIT` and
-  `Copyright (c) 2026 Even Seal Productions`, in the file's comment syntax, after any shebang.
+  `Copyright (c) 2026 Even Seal Productions`, in the file's comment syntax, after any shebang (and, in the vendored
+  `scripts/ship-attest.mjs`, after its leading `// biome-ignore-all` lines).
   `test/license-headers.test.ts` fails without it. `vendor/` and fixtures keep their own.
 
 ## Invariants
